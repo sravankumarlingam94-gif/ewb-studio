@@ -70,6 +70,32 @@ function msg(t,ok){var m=$('msg');m.textContent=t||'';m.className='msg'+(ok?' ok
 function busy(on,t){$('go').disabled=on;$('go').textContent=on?(t||'Signing in…'):'Sign in';}
 function b64d(s){var b=atob(s),u=new Uint8Array(b.length);for(var i=0;i<b.length;i++)u[i]=b.charCodeAt(i);return u;}
 function gunzip(u){return new Response(new Blob([u]).stream().pipeThrough(new DecompressionStream('gzip'))).arrayBuffer();}
+function gzip(u){return new Response(new Blob([u]).stream().pipeThrough(new CompressionStream('gzip'))).arrayBuffer();}
+function b64e(u){var s='';for(var i=0;i<u.length;i+=0x8000)s+=String.fromCharCode.apply(null,u.subarray(i,i+0x8000));return btoa(s);}
+/* ---- saved data: encrypted with the application key, kept in private storage (owner only) and on this device ---- */
+var DATA='data/ewb-data.enc';
+function makeStore(DK,uid){
+  function seal(o){var iv=crypto.getRandomValues(new Uint8Array(12));return gzip(enc.encode(JSON.stringify(o))).then(function(z){return crypto.subtle.encrypt({name:'AES-GCM',iv:iv},DK,z);}).then(function(ct){return JSON.stringify({v:1,i:b64e(iv),d:b64e(new Uint8Array(ct))});});}
+  function unseal(t){var e=JSON.parse(t);return crypto.subtle.decrypt({name:'AES-GCM',iv:b64d(e.i)},DK,b64d(e.d)).then(function(p){return gunzip(new Uint8Array(p));}).then(function(b){return JSON.parse(dec.decode(b));});}
+  function db(){return new Promise(function(res,rej){var q=indexedDB.open('ewbstudio',1);q.onupgradeneeded=function(){q.result.createObjectStore('kv');};q.onsuccess=function(){res(q.result);};q.onerror=function(){rej(q.error);};});}
+  var LK='data:'+uid;
+  return Object.freeze({
+    loadLocal:async function(){var raw=null;try{var d=await db();raw=await new Promise(function(res,rej){var t=d.transaction('kv').objectStore('kv').get(LK);t.onsuccess=function(){res(t.result||null);};t.onerror=function(){rej(t.error);};});}catch(e){return {ok:true,data:null};}
+      if(!raw)return {ok:true,data:null};try{return {ok:true,data:await unseal(raw)};}catch(e){return {ok:false,locked:true};}},
+    saveLocal:async function(o){try{var t=await seal(o);var d=await db();await new Promise(function(res,rej){var x=d.transaction('kv','readwrite');x.objectStore('kv').put(t,LK);x.oncomplete=res;x.onerror=function(){rej(x.error);};});return true;}catch(e){return false;}},
+    loadCloud:async function(){try{var tok=(await SB.auth.getSession()).data.session;tok=tok&&tok.access_token;if(!tok)return {ok:false};
+      var r=await fetch(SB_URL+'/storage/v1/object/authenticated/'+BUCKET+'/'+DATA+'?t='+Date.now(),{headers:{Authorization:'Bearer '+tok,apikey:SB_KEY},cache:'no-store'});
+      if(r.ok)return {ok:true,data:await unseal(await r.text())};
+      var b='';try{b=await r.text();}catch(e){}
+      if((r.status===400||r.status===404)&&/not.?found/i.test(b))return {ok:true,data:null};
+      return {ok:false};}catch(e){return {ok:false};}},
+    saveCloud:async function(o){try{var t=await seal(o);var blob=new Blob([t],{type:'application/octet-stream'});var opt={upsert:true,cacheControl:'0',contentType:'application/octet-stream'};
+      var u=await SB.storage.from(BUCKET).upload(DATA,blob,opt);if(u.error)return {ok:false};
+      var d=new Date(),day=d.getFullYear()+'-'+('0'+(d.getMonth()+1)).slice(-2)+'-'+('0'+d.getDate()).slice(-2);
+      try{await SB.storage.from(BUCKET).upload('data/history/'+day+'.enc',blob,opt);}catch(e){} /* one dated copy per day */
+      return {ok:true};}catch(e){return {ok:false};}}
+  });
+}
 var LS={get:function(k){try{return localStorage.getItem(k)}catch(e){return null}},set:function(k,v){try{localStorage.setItem(k,v)}catch(e){}}};
 function lockedFor(){return Math.max(0,(+(LS.get('ewbs.until')||0))-Date.now());}
 function fail(text){var f=(+(LS.get('ewbs.fails')||0))+1;LS.set('ewbs.fails',String(f));
@@ -79,14 +105,14 @@ function fail(text){var f=(+(LS.get('ewbs.fails')||0))+1;LS.set('ewbs.fails',Str
 if(!window.supabase||!window.crypto||!crypto.subtle||typeof DecompressionStream==='undefined'){msg('Please open this page in the latest Microsoft Edge or Google Chrome.');busy(true,'Unavailable');return;}
 var SB=window.supabase.createClient(SB_URL,SB_KEY,{auth:{persistSession:true,autoRefreshToken:true,storageKey:'ewbstudio_auth_v1',storage:window.sessionStorage}});
 
-function mount(txt,email){
+function mount(txt,email,store){
   var P=JSON.parse(txt);
   document.title=P.title||document.title;
   document.head.querySelectorAll('style').forEach(function(s){s.remove();});
   var st=document.createElement('style');st.textContent=P.css;document.head.appendChild(st);
   document.documentElement.style.colorScheme='light';
   document.body.innerHTML=P.html;
-  window.VAULT=Object.freeze({user:email,lock:function(){SB.auth.signOut().finally(function(){location.reload();});}});
+  window.VAULT=Object.freeze({user:email,store:store,lock:function(){SB.auth.signOut().finally(function(){location.reload();});}});
   P.js.forEach(function(code){var s=document.createElement('script');s.textContent=code;document.body.appendChild(s);});
 }
 async function enter(session){
@@ -112,12 +138,12 @@ async function enter(session){
     }
   }catch(e){}
   if(!env){busy(false);msg(res.status===400||res.status===404?'Application package is not installed yet. Open the install file once and sign in.':'Could not load the application ('+res.status+').');return;}
-  var key=await crypto.subtle.importKey('raw',b64d(r.data.k),{name:'AES-GCM'},false,['decrypt']);
+  var key=await crypto.subtle.importKey('raw',b64d(r.data.k),{name:'AES-GCM'},false,['encrypt','decrypt']);
   r=null;
   var pt=await crypto.subtle.decrypt({name:'AES-GCM',iv:b64d(env.i)},key,b64d(env.d));
   var txt=dec.decode(await gunzip(new Uint8Array(pt)));
   LS.set('ewbs.fails','0');LS.set('ewbs.until','0');
-  mount(txt,session.user.email);
+  mount(txt,session.user.email,makeStore(key,session.user.id));
 }
 /* ---- install as an app ---- */
 var standalone=window.matchMedia('(display-mode: standalone)').matches||navigator.standalone===true;

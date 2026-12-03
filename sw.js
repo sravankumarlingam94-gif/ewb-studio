@@ -1,5 +1,5 @@
 /* E-Way Bill Studio: install support. Caches only the public sign-in shell; the application itself is never cached. */
-var CACHE = 'ewbs-shell-v2';
+var CACHE = 'ewbs-shell-v3';
 var CORE = ['./', './index.html', './manifest.json', './icon-192.png', './icon-512.png', './apple-touch-icon.png', './vendor/supabase.js'];
 self.addEventListener('install', function (e) {
   e.waitUntil(caches.open(CACHE).then(function (c) { return c.addAll(CORE); }).then(function () { return self.skipWaiting(); }));
